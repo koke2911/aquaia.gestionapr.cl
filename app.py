@@ -17,11 +17,11 @@ CORS(app)
 # DATA_URL_DEUDA=https://gestionapr.cl/public/Webpay/consulta_deuda
 # AUTH_USER=puntoblue
 # AUTH_PASS=pb380380$#
-AUTH_URL      = os.getenv("AUTH_URL", "http://10.8.91.247:8080/public_html/public/Auth/create")
-DATA_URL_HIST = os.getenv("DATA_URL_HIST", "http://10.8.91.247:8080/public_html/public/AquiaIA/consulta_historico_consumo")
+# AUTH_URL      = os.getenv("AUTH_URL", "http://10.8.91.247:8080/public_html/public/Auth/create")
+# DATA_URL_HIST = os.getenv("DATA_URL_HIST", "http://10.8.91.247:8080/public_html/public/AquiaIA/consulta_historico_consumo")
 
-# AUTH_URL      = os.getenv("AUTH_URL", "https://gestionapr.cl/public/Auth/create")
-# DATA_URL_HIST = os.getenv("DATA_URL_HIST", "https://gestionapr.cl/public/AquiaIA/consulta_historico_consumo")
+AUTH_URL      = os.getenv("AUTH_URL", "https://gestionapr.cl/public/Auth/create")
+DATA_URL_HIST = os.getenv("DATA_URL_HIST", "https://gestionapr.cl/public/AquiaIA/consulta_historico_consumo")
 
 AUTH_USER     = os.getenv("AUTH_USER", "aquaia")
 AUTH_PASS     = os.getenv("AUTH_PASS", "aquaia1234")
