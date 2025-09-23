@@ -1,0 +1,6 @@
+# Ignorar todo
+*
+
+# Excepto app.py y este mismo archivo
+!.gitignore
+!app.py
