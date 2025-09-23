@@ -9,6 +9,7 @@ from flask_cors import CORS
 
 app = Flask(__name__)
 CORS(app) 
+#COMENTARIO
 # ========= Configuración por variables de entorno =========
 # Ejemplo (en cPanel -> Setup Python App -> Environment Variables):
 # AUTH_URL=https://gestionapr.cl/public/Auth/create
