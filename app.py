@@ -1,0 +1,713 @@
+# app.py
+from flask import Flask, jsonify, request
+import os
+import requests
+import pandas as pd
+from prophet import Prophet
+import numpy as np  
+from flask_cors import CORS
+
+app = Flask(__name__)
+CORS(app) 
+# ========= Configuración por variables de entorno =========
+# Ejemplo (en cPanel -> Setup Python App -> Environment Variables):
+# AUTH_URL=https://gestionapr.cl/public/Auth/create
+# DATA_URL_HIST=https://gestionapr.cl/public/AquiaIA/consulta_historico_consumo
+# DATA_URL_DEUDA=https://gestionapr.cl/public/Webpay/consulta_deuda
+# AUTH_USER=puntoblue
+# AUTH_PASS=pb380380$#
+AUTH_URL      = os.getenv("AUTH_URL", "http://10.8.91.247:8080/public_html/public/Auth/create")
+DATA_URL_HIST = os.getenv("DATA_URL_HIST", "http://10.8.91.247:8080/public_html/public/AquiaIA/consulta_historico_consumo")
+
+# AUTH_URL      = os.getenv("AUTH_URL", "https://gestionapr.cl/public/Auth/create")
+# DATA_URL_HIST = os.getenv("DATA_URL_HIST", "https://gestionapr.cl/public/AquiaIA/consulta_historico_consumo")
+
+AUTH_USER     = os.getenv("AUTH_USER", "aquaia")
+AUTH_PASS     = os.getenv("AUTH_PASS", "aquaia1234")
+
+TIMEOUT = 25  # segundos
+
+# ========= Helpers de red =========
+
+def get_token():
+    """Obtiene token desde Auth/create con usuario/clave."""
+    try:
+        resp = requests.post(
+            AUTH_URL,
+            data={"usuario": AUTH_USER, "clave": AUTH_PASS},
+            timeout=TIMEOUT
+        )
+        resp.raise_for_status()
+        j = resp.json()
+        token = j.get("token")
+        if not token:
+            raise ValueError("Auth/create no devolvió 'token'")
+        return token
+    except Exception as e:
+        raise RuntimeError(f"No se pudo obtener token: {e}")
+
+def call_php_post(url, payload, token):
+    """POST a API PHP con Authorization: <token> y FORM payload."""
+    headers = {
+        "Authorization": token,                 # si usas 'Bearer ' ajusta aquí
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json",
+    }
+    # OJO: usa data= (NO json=)
+    resp = requests.post(url, data=payload, headers=headers, timeout=TIMEOUT)
+    return resp
+
+    """GET a API PHP con Authorization: <token> y querystring."""
+    headers = {"Authorization": token}
+    resp = requests.get(url, params=params, headers=headers, timeout=TIMEOUT)
+    return resp
+
+def to_dataframe_from_php(resp):
+    """Convierte respuesta PHP (puede ser [..] o {data:[..]}) a DataFrame."""
+    payload = resp.json()
+    data = payload["data"] if isinstance(payload, dict) and "data" in payload else payload
+    df = pd.DataFrame(data)
+    return df
+
+# ========= Endpoints =========
+
+@app.route("/", methods=["GET"])
+def health():
+    return "✅ AquaIA API OK"
+
+# --------- (1) Predicción por APR (POST) -----------
+# Body JSON:
+# {
+#   "id_apr": 7,                   // requerido
+#   "id_socio": 1841,              // opcional
+#   "from": "2021-01-01",          // opcional
+#   "to":   "2025-08-01",          // opcional
+#   "periods": 6                   // opcional (meses a proyectar)
+# }
+@app.route("/predicciones/consumo", methods=["POST"])
+def prediccion_consumo_por_apr():
+    body = request.get_json(silent=True) or {}
+    print("body:", body)
+    
+    id_apr   = body.get("id_apr")
+    id_socio = body.get("id_socio")
+    date_from = body.get("from")
+    date_to   = body.get("to")
+    periods   = int(body.get("periods", 8))
+    start_from = body.get("start_from")  # opcional: "now" o "YYYY-MM-DD"
+    
+
+    if not id_apr:
+        return jsonify({"error": "id_apr es requerido"}), 400
+
+    # 1) token
+    try:
+        token = get_token()
+    except Exception as e:
+        return jsonify({"error": str(e)}), 502
+
+    # 2) POST a tu PHP consulta_historico_consumo
+    php_payload = {"id_apr": id_apr}
+    if id_socio is not None: php_payload["id_socio"] = id_socio
+    if date_from: php_payload["from"] = date_from
+    if date_to:   php_payload["to"]   = date_to
+    
+    # return jsonify(php_payload), 502
+
+    try:
+        resp = call_php_post(DATA_URL_HIST, php_payload, token)
+       
+        # return resp
+    except requests.RequestException as e:
+        return jsonify({"error": "No se pudo conectar a API PHP", "detail": str(e)}), 502
+
+    if resp.status_code != 200:
+        return jsonify({"error": "API PHP respondió con error", "status": resp.status_code, "body": resp.text[:500]}), 502
+
+    # 3) DataFrame
+    try:
+        df = to_dataframe_from_php(resp)
+    except Exception as e:
+        return jsonify({"error": "Respuesta PHP inválida", "detail": str(e)}), 502
+
+    if df.empty:
+        return jsonify({"error": "No hay datos para entrenar"}), 400
+
+    apr_nombre = None
+    if "apr_nombre" in df.columns:
+        # primer no-nulo, o la moda si prefieres asegurar consistencia
+        non_null = df["apr_nombre"].dropna()
+        if not non_null.empty:
+            apr_nombre = non_null.mode().iloc[0]  # usa el valor más frecuente
+
+    if "estado" in df.columns:
+            df = df.loc[df["estado"].str.upper() != "ELIMINADO"]
+
+    # 4) Normalizar tipos esperados por Prophet: ds (fecha mensual), y (numérico)
+    if "ds" not in df or "y" not in df:
+        return jsonify({"error": "Faltan columnas requeridas (ds, y) en la respuesta de PHP"}), 500
+
+    # Asegurar tipos
+    df["ds"] = pd.to_datetime(df["ds"], errors="coerce")
+    df["y"]  = pd.to_numeric(df["y"], errors="coerce")
+    df = df.dropna(subset=["ds", "y"])
+
+    # Si pediste por socio, trabajar directo con esa serie;
+    # si no, agregamos global por APR (sum por fecha)
+    if id_socio is None:
+        df = df.groupby("ds", as_index=False)["y"].sum()
+
+
+    if len(df) < 6:
+        return jsonify({"error": "Datos insuficientes para entrenar (mínimo 6 puntos mensuales)"}), 400
+
+       # 5) Prophet (no-negativos con growth logístico + cap dinámico)
+    try:
+        # Ordenar por fecha
+        df = df.sort_values("ds").reset_index(drop=True)
+
+        # cap dinámico: 30% sobre el máx histórico (ajusta si quieres)
+        cap = float(df["y"].max()) * 1.2
+        # Si hay ceros y usaremos estacionalidad multiplicativa,
+        # agrega una epsilon mínima para evitar problemas numéricos
+        eps = 1e-6
+        y_is_all_zero = (df["y"].max() <= 0)
+        if y_is_all_zero:
+            # evita entrenar con todo 0 (no tiene sentido para multiplicativa)
+            return jsonify({"error": "Todos los valores históricos son 0; no es posible entrenar."}), 400
+
+        df["cap"] = cap
+        df["floor"] = 0.0
+        # Sugerencia: si tienes muchos ceros, puedes elevarlos un poco:
+        df["y"] = np.where(df["y"] < eps, eps, df["y"])
+
+        model = Prophet(
+            growth="logistic",
+            yearly_seasonality=True,
+            seasonality_mode="multiplicative",   # estacionalidad proporcional al nivel
+            # Algunos knobs que ayudan a suavizar/ajustar:
+            changepoint_prior_scale=0.5,         # menos/más flex en tendencia
+            seasonality_prior_scale=10.0,
+            interval_width=0.20         # ajusta si sobre/infra-ajusta
+        )
+        model.fit(df[["ds", "y", "cap", "floor"]])
+
+        # Futuro a INICIO de mes (más prolijo para series mensuales)
+        future = model.make_future_dataframe(periods=periods, freq="MS")
+        future["cap"] = cap
+        future["floor"] = 0.0
+        fc = model.predict(future)
+    except Exception as e:
+        return jsonify({"error": "Falla al entrenar/predict con Prophet", "detail": str(e)}), 500
+
+    # === Determinar desde dónde cortar el forecast ===
+    start_from = body.get("start_from")       # "now" | "YYYY-MM-DD" | None
+    include_fitted = bool(body.get("include_fitted", False))  # <- NUEVO
+
+    # 1) Normalizar start_pref
+    if start_from:
+        if start_from == "now":
+            today = pd.Timestamp.today()
+            start_pref = pd.Timestamp(today.year, today.month, 1)
+        else:
+            try:
+                parsed = pd.to_datetime(start_from)
+                start_pref = pd.Timestamp(parsed.year, parsed.month, 1)
+            except Exception:
+                today = pd.Timestamp.today()
+                start_pref = pd.Timestamp(today.year, today.month, 1)
+    else:
+        # si no viene, por defecto arranca en el mes siguiente al histórico
+        start_pref = df["ds"].max() + pd.offsets.MonthBegin(1)
+
+    # 2) Calcular el primer mes realmente "futuro" según el histórico
+    first_after_hist = df["ds"].max() + pd.offsets.MonthBegin(1)
+
+    # 3) Elegir la fecha de corte efectiva:
+    #    - si include_fitted=True -> usa start_pref tal cual (permite meses dentro del histórico)
+    #    - si include_fitted=False -> no permitir antes de first_after_hist (solo futuro)
+    start_cut = start_pref if include_fitted else max(start_pref, first_after_hist)
+
+    # 4) Asegurar tipo fecha y cortar
+    fc["ds"] = pd.to_datetime(fc["ds"], errors="coerce")
+    fc_slice = fc.loc[fc["ds"] >= start_cut].head(periods)
+
+    if fc_slice.empty:
+        last_fc = fc["ds"].max()
+        first_fc = fc["ds"].min()
+        return jsonify({
+            "error": f"No hay proyecciones desde {start_cut.strftime('%Y-%m-%d')}.",
+            "hint": {
+                "start_from_solicitado": start_from,
+                "include_fitted": include_fitted,
+                "primer_mes_en_fc": first_fc.strftime("%Y-%m-%d") if pd.notna(first_fc) else None,
+                "ultimo_mes_en_fc": last_fc.strftime("%Y-%m-%d") if pd.notna(last_fc) else None
+            }
+        }), 400
+
+    out = fc_slice[["ds", "yhat", "yhat_lower", "yhat_upper"]].copy()
+    out[["yhat", "yhat_lower", "yhat_upper"]] = out[["yhat", "yhat_lower", "yhat_upper"]].clip(lower=0)
+    out["ds"] = out["ds"].dt.strftime("%Y-%m-%d")
+
+    return jsonify({
+        "meta": {
+            "id_apr": id_apr,
+            "apr_nombre": apr_nombre,  
+            "id_socio": id_socio,
+            "periods": periods,
+            "growth": "logistic",
+            "floor": 0,
+            "cap": cap,
+            "seasonality_mode": "multiplicative",
+            "clipped_nonnegative": True,
+            "start_from_requested": start_from,
+            "include_fitted": include_fitted,
+            "start_from_effective": start_cut.strftime("%Y-%m-%d")
+        },
+        "prediccion": out.to_dict(orient="records")
+    })
+
+@app.route("/predicciones/ganancias", methods=["POST"])
+def prediccion_ganancias():
+    body = request.get_json(silent=True) or {}
+    print("body:", body)
+
+    id_apr      = body.get("id_apr")
+    id_socio    = body.get("id_socio")
+    date_from   = body.get("from")
+    date_to     = body.get("to")
+    periods     = int(body.get("periods", 8))
+    start_from  = body.get("start_from")               # "now" | "YYYY-MM-DD" | None
+    include_fit = bool(body.get("include_fitted", False))
+
+    if not id_apr:
+        return jsonify({"error": "id_apr es requerido"}), 400
+
+    # 1) token
+    try:
+        token = get_token()
+    except Exception as e:
+        return jsonify({"error": str(e)}), 502
+
+    # 2) POST a tu PHP (mismo endpoint que consumo histórico)
+    php_payload = {"id_apr": id_apr}
+    if id_socio is not None: php_payload["id_socio"] = id_socio
+    if date_from: php_payload["from"] = date_from
+    if date_to:   php_payload["to"]   = date_to
+
+    try:
+        resp = call_php_post(DATA_URL_HIST, php_payload, token)
+    except requests.RequestException as e:
+        return jsonify({"error": "No se pudo conectar a API PHP", "detail": str(e)}), 502
+
+    if resp.status_code != 200:
+        return jsonify({"error": "API PHP respondió con error", "status": resp.status_code, "body": resp.text[:500]}), 502
+
+    # 3) DataFrame
+    try:
+        df = to_dataframe_from_php(resp)
+    except Exception as e:
+        return jsonify({"error": "Respuesta PHP inválida", "detail": str(e)}), 502
+
+    if df.empty:
+        return jsonify({"error": "No hay datos para entrenar"}), 400
+
+    # --- Capturar nombre APR (si viene) ---
+    apr_nombre = None
+    if "apr_nombre" in df.columns:
+        non_null = df["apr_nombre"].dropna()
+        if not non_null.empty:
+            apr_nombre = non_null.mode().iloc[0]
+
+    # 4) Normalizar columnas
+    if "ds" not in df or "total" not in df:
+        return jsonify({"error": "Faltan columnas requeridas en respuesta PHP (ds, total)"}), 500
+
+    # Si el PHP no filtró por socio y lo enviaste, filtramos aquí por seguridad
+    if id_socio is not None and "id_socio" in df.columns:
+        try:
+            df["id_socio"] = pd.to_numeric(df["id_socio"], errors="coerce")
+            df = df.loc[df["id_socio"] == int(id_socio)]
+        except Exception:
+            pass
+
+    # Tipos
+    df["ds"]     = pd.to_datetime(df["ds"], errors="coerce")
+    df["total"]  = pd.to_numeric(df["total"], errors="coerce")  # pesos
+    df = df.dropna(subset=["ds", "total"])
+
+    # (Opcional) si hay columna "estado" y quieres excluir eliminados:
+    if "estado" in df.columns:
+        df = df.loc[df["estado"].str.upper() != "ELIMINADO"]
+        df = df.loc[df["estado"].str.upper() != "PENDIENTE"]
+
+    # Agregación por mes si NO hay socio (ganancia total APR)
+    if id_socio is None:
+        df = df.groupby("ds", as_index=False)["total"].sum()
+
+    df = df.rename(columns={"y": "metros"})
+    # Prophet espera y
+    df = df.rename(columns={"total": "y"})
+
+    if len(df) < 6:
+        return jsonify({"error": "Datos insuficientes para entrenar (mínimo 6 puntos mensuales)"}), 400
+
+    # 5) Prophet (no-negativos con growth logístico + cap dinámico)
+    try:
+        df = df.sort_values("ds").reset_index(drop=True)
+
+        # cap: 20% sobre el máximo histórico de $ (ajusta si quieres)
+        cap_factor = 1.20
+        cap = float(df["y"].max()) * cap_factor
+
+        eps = 1e-6
+        if df["y"].max() <= 0:
+            return jsonify({"error": "Todos los valores históricos de $ son 0; no es posible entrenar."}), 400
+
+        df["y"] = np.where(df["y"] < eps, eps, df["y"])
+        df["cap"] = cap
+        df["floor"] = 0.0
+
+        print(df)
+        model = Prophet(
+            growth="logistic",
+            yearly_seasonality=True,
+            seasonality_mode="multiplicative",
+            changepoint_prior_scale=0.5,
+            seasonality_prior_scale=10.0,
+            interval_width=0.95       # banda de confianza 95%
+        )
+        model.fit(df[["ds", "y", "cap", "floor"]])
+
+        future = model.make_future_dataframe(periods=periods, freq="MS")  # inicio de mes
+        future["cap"] = cap
+        future["floor"] = 0.0
+        fc = model.predict(future)
+    except Exception as e:
+        return jsonify({"error": "Falla al entrenar/predict con Prophet", "detail": str(e)}), 500
+
+    # 6) Corte según start_from / include_fitted
+    if start_from:
+        if start_from == "now":
+            today = pd.Timestamp.today()
+            start_pref = pd.Timestamp(today.year, today.month, 1)
+        else:
+            try:
+                parsed = pd.to_datetime(start_from)
+                start_pref = pd.Timestamp(parsed.year, parsed.month, 1)
+            except Exception:
+                today = pd.Timestamp.today()
+                start_pref = pd.Timestamp(today.year, today.month, 1)
+    else:
+        start_pref = df["ds"].max() + pd.offsets.MonthBegin(1)
+
+    first_after_hist = df["ds"].max() + pd.offsets.MonthBegin(1)
+    start_cut = start_pref if include_fit else max(start_pref, first_after_hist)
+
+    fc["ds"] = pd.to_datetime(fc["ds"], errors="coerce")
+    fc_slice = fc.loc[fc["ds"] >= start_cut].head(periods)
+
+    if fc_slice.empty:
+        last_fc = fc["ds"].max()
+        first_fc = fc["ds"].min()
+        return jsonify({
+            "error": f"No hay proyecciones desde {start_cut.strftime('%Y-%m-%d')}.",
+            "hint": {
+                "start_from_solicitado": start_from,
+                "include_fitted": include_fit,
+                "primer_mes_en_fc": first_fc.strftime("%Y-%m-%d") if pd.notna(first_fc) else None,
+                "ultimo_mes_en_fc": last_fc.strftime("%Y-%m-%d") if pd.notna(last_fc) else None
+            }
+        }), 400
+
+    out = fc_slice[["ds", "yhat", "yhat_lower", "yhat_upper"]].copy()
+    out[["yhat", "yhat_lower", "yhat_upper"]] = out[["yhat", "yhat_lower", "yhat_upper"]].clip(lower=0)
+    out["ds"] = out["ds"].dt.strftime("%Y-%m-%d")
+
+    return jsonify({
+        "meta": {
+            "id_apr": id_apr,
+            "apr_nombre": apr_nombre,
+            "id_socio": id_socio,
+            "periods": periods,
+            "growth": "logistic",
+            "floor": 0,
+            "cap": cap,
+            "cap_factor": cap_factor,
+            "seasonality_mode": "multiplicative",
+            "interval_width": 0.95,
+            "clipped_nonnegative": True,
+            "start_from_requested": start_from,
+            "include_fitted": include_fit,
+            "start_from_effective": start_cut.strftime("%Y-%m-%d"),
+            "units": "CLP"
+        },
+        "prediccion": out.to_dict(orient="records")
+    })
+
+@app.route("/estadisticas", methods=["POST"])
+def estadisticas_apr():
+    """
+    Estadísticas a partir del endpoint PHP:
+      Base (solo PAGADO):
+        - resumen_mensual (sum total, sum y, socios activos)
+        - ticket_promedio_mensual
+        - variacion (MoM / YoY) sobre total/consumo/ticket
+        - distribucion_tarifa
+        - estacionalidad
+      Morosidad (PENDIENTE):
+        - morosidad_mensual (pendiente por mes, morosos únicos)
+        - pagado_vs_pendiente_mensual (apilado)
+        - kpis_morosidad (totales periodo, tasa)
+        - top_deudores
+    """
+    body = request.get_json(silent=True) or {}
+    id_apr   = body.get("id_apr")
+    id_socio = body.get("id_socio")
+    date_from = body.get("from")
+    date_to   = body.get("to")
+
+    if not id_apr:
+        return jsonify({"error": "id_apr es requerido"}), 400
+
+    # 1) token
+    try:
+        token = get_token()
+    except Exception as e:
+        return jsonify({"error": str(e)}), 502
+
+    # 2) Traer datos desde PHP
+    php_payload = {"id_apr": id_apr}
+    if id_socio is not None: php_payload["id_socio"] = id_socio
+    if date_from: php_payload["from"] = date_from
+    if date_to:   php_payload["to"]   = date_to
+
+    try:
+        resp = call_php_post(DATA_URL_HIST, php_payload, token)
+    except requests.RequestException as e:
+        return jsonify({"error": "No se pudo conectar a API PHP", "detail": str(e)}), 502
+
+    if resp.status_code != 200:
+        return jsonify({
+            "error": "API PHP respondió con error",
+            "status": resp.status_code,
+            "body": resp.text[:500]
+        }), 502
+
+    # 3) a DataFrame
+    try:
+        df = to_dataframe_from_php(resp)
+        # print(df)
+    except Exception as e:
+        return jsonify({"error": "Respuesta PHP inválida", "detail": str(e)}), 502
+
+    if df.empty:
+        return jsonify({"error": "No hay datos"}), 400
+
+    # 4) Capturar nombre APR si viene
+    apr_nombre = None
+    if "apr_nombre" in df.columns:
+        nn = df["apr_nombre"].dropna()
+        if not nn.empty:
+            apr_nombre = nn.mode().iloc[0]
+
+    # 5) Normalizar tipos base
+    req_cols = {"ds", "y", "total"}
+    if not req_cols.issubset(set(df.columns)):
+        return jsonify({"error": "Faltan columnas requeridas (ds, y, total)"}), 500
+
+    df["ds"]    = pd.to_datetime(df["ds"], errors="coerce")
+    df["y"]     = pd.to_numeric(df["y"], errors="coerce")
+    df["total"] = pd.to_numeric(df["total"], errors="coerce")
+
+    # limpiar estados eliminados, normalizar 'estado'
+    if "estado" in df.columns:
+        df["estado_up"] = df["estado"].astype(str).str.upper().str.strip()
+        df = df.loc[df["estado_up"] != "ELIMINADO"]
+    else:
+        df["estado_up"] = "PAGADO"  # si no viene, asumimos pagado (defensivo)
+
+    # Filtrado defensivo por socio
+    if id_socio is not None and "id_socio" in df.columns:
+        df["id_socio"] = pd.to_numeric(df["id_socio"], errors="coerce")
+        df = df.loc[df["id_socio"] == int(id_socio)]
+
+    df = df.dropna(subset=["ds", "y", "total"]).sort_values("ds").reset_index(drop=True)
+    if df.empty:
+        return jsonify({"error": "No hay datos válidos tras normalizar"}), 400
+
+    # === Split por estado
+    df_paid = df.loc[df["estado_up"] == "PAGADO"].copy()
+    df_pend = df.loc[df["estado_up"] == "PENDIENTE"].copy()
+
+    # --------- BASE (solo PAGADO) ---------
+    # Socios activos por mes en pagado
+    mensual = df_paid.groupby("ds", as_index=False).agg(
+        total_mensual=("total", "sum"),
+        consumo_mensual=("y", "sum"),
+        socios_activos=("id_socio", lambda s: s.nunique() if s is not None else 0)
+    )
+
+    # Ticket promedio mensual
+    mensual["ticket_promedio"] = mensual.apply(
+        lambda r: (r["total_mensual"] / r["socios_activos"]) if r["socios_activos"] not in [0, None] else None,
+        axis=1
+    )
+
+    # Top socios (pagado)
+    top_socios = []
+    if "id_socio" in df_paid.columns and "nombre" in df_paid.columns:
+        agg_socios = df_paid.groupby(["id_socio", "nombre"], as_index=False).agg(
+            total_sum=("total", "sum"),
+            consumo_sum=("y", "sum")
+        ).sort_values(["total_sum", "consumo_sum"], ascending=[False, False])
+        top_socios = agg_socios.head(5).to_dict(orient="records")
+
+    # Distribución por tarifa (pagado)
+    dist_tarifa = []
+    if "tarifa" in df_paid.columns:
+        grp = df_paid.groupby("tarifa", as_index=False).agg(
+            total_sum=("total", "sum"),
+            consumo_sum=("y", "sum"),
+            socios_unicos=("id_socio", lambda s: s.nunique() if s is not None else 0)
+        ).sort_values("total_sum", ascending=False)
+        total_global = grp["total_sum"].sum() or 0
+        if total_global > 0:
+            grp["participacion"] = grp["total_sum"] / total_global
+        dist_tarifa = grp.to_dict(orient="records")
+
+    # Variaciones (MoM/YoY) sobre pagado
+    variacion = {}
+    if len(mensual) >= 2:
+        m = mensual.set_index("ds").sort_index()
+        ultimo = m.iloc[-1]; penultimo = m.iloc[-2]
+        def pct(a, b): 
+            return (a - b) / b if pd.notna(a) and pd.notna(b) and b not in [0, None] else None
+        variacion["MoM_total"]   = pct(ultimo["total_mensual"],   penultimo["total_mensual"])
+        variacion["MoM_consumo"] = pct(ultimo["consumo_mensual"], penultimo["consumo_mensual"])
+        variacion["MoM_ticket"]  = pct(ultimo["ticket_promedio"], penultimo["ticket_promedio"])
+
+    try:
+        mens = mensual.copy()
+        mens["year"] = mens["ds"].dt.year
+        mens["month"] = mens["ds"].dt.month
+        last_row = mens.iloc[-1]
+        prev = mens[(mens["year"] == last_row["year"] - 1) & (mens["month"] == last_row["month"])]
+        if not prev.empty:
+            def pct2(a, b): 
+                return (a - b) / b if pd.notna(a) and pd.notna(b) and b not in [0, None] else None
+            variacion["YoY_total"]   = pct2(last_row["total_mensual"],   prev.iloc[0]["total_mensual"])
+            variacion["YoY_consumo"] = pct2(last_row["consumo_mensual"], prev.iloc[0]["consumo_mensual"])
+            variacion["YoY_ticket"]  = pct2(last_row["ticket_promedio"], prev.iloc[0]["ticket_promedio"])
+    except Exception:
+        pass
+
+    # Estacionalidad (promedios sobre pagado)
+    estacionalidad = []
+    try:
+        tmp = df_paid.copy()
+        tmp["mes_calendario"] = tmp["ds"].dt.month
+        est = tmp.groupby("mes_calendario", as_index=False).agg(
+            total_prom=("total", "mean"),
+            consumo_prom=("y", "mean")
+        ).sort_values("mes_calendario")
+        estacionalidad = est.to_dict(orient="records")
+    except Exception:
+        pass
+
+    # Serialización del mensual (pagado)
+    mensual_out = mensual.copy()
+    mensual_out["ds"] = mensual_out["ds"].dt.strftime("%Y-%m-%d")
+
+    # --------- MOROSIDAD (PENDIENTE) ---------
+    morosidad_mensual = []
+    pagado_vs_pendiente_mensual = []
+    kpis_morosidad = {
+        "total_pagado_periodo": 0.0,
+        "total_pendiente_periodo": 0.0,
+        "tasa_morosidad_periodo": None,
+        "morosos_unicos_ultimo_mes": None
+    }
+    top_deudores = []
+
+    if not df_pend.empty:
+        pend_m = df_pend.groupby("ds", as_index=False).agg(
+            pendiente_mensual=("total", "sum"),
+            morosos_unicos=("id_socio", lambda s: s.nunique() if s is not None else 0)
+        ).sort_values("ds")
+        morosidad_mensual = pend_m.assign(
+            ds=pend_m["ds"].dt.strftime("%Y-%m-%d")
+        ).to_dict(orient="records")
+
+        # Pagado vs pendiente por mes (para apilar)
+        paid_m = df_paid.groupby("ds", as_index=False).agg(pagado_mensual=("total", "sum"))
+        mix = pd.merge(paid_m, pend_m, on="ds", how="outer").fillna(0.0).sort_values("ds")
+        pagado_vs_pendiente_mensual = mix.assign(
+            ds=mix["ds"].dt.strftime("%Y-%m-%d")
+        ).to_dict(orient="records")
+
+        # KPIs periodo
+        total_pagado = df_paid["total"].sum() if not df_paid.empty else 0.0
+        total_pend   = df_pend["total"].sum()
+        tasa = (total_pend / (total_pend + total_pagado)) if (total_pend + total_pagado) > 0 else None
+
+        # Morosos únicos del último mes disponible (en pendiente)
+        last_ds_pend = df_pend["ds"].max()
+        morosos_ult = None
+        if pd.notna(last_ds_pend):
+            morosos_ult = df_pend.loc[df_pend["ds"] == last_ds_pend, "id_socio"].nunique()
+
+        kpis_morosidad = {
+            "total_pagado_periodo": float(total_pagado),
+            "total_pendiente_periodo": float(total_pend),
+            "tasa_morosidad_periodo": float(tasa) if tasa is not None else None,
+            "morosos_unicos_ultimo_mes": int(morosos_ult) if morosos_ult is not None else None,
+            "ultimo_mes_morosidad": last_ds_pend.strftime("%Y-%m-%d") if pd.notna(last_ds_pend) else None
+        }
+        # Top deudores
+        if "id_socio" in df_pend.columns and "nombre" in df_pend.columns:
+            td = df_pend.copy()
+            # Normaliza a mes (YYYY-MM)
+            td["mes"] = td["ds"].dt.to_period("M")
+            td_agg = td.groupby(["id_socio", "nombre"], as_index=False).agg(
+                pendiente_sum=("total", "sum"),
+                consumo_sum=("y", "sum"),
+                meses_morosidad=("mes", "nunique")   # <-- NUEVO
+            ).sort_values(["pendiente_sum", "meses_morosidad"], ascending=[False, False])
+            top_deudores = td_agg.head(10).to_dict(orient="records")
+            
+    return jsonify({
+        "meta": {
+            "id_apr": id_apr,
+            "apr_nombre": apr_nombre,
+            "id_socio": id_socio,
+            "from": date_from,
+            "to": date_to
+        },
+        # Base (PAGADO)
+        "resumen_mensual": mensual_out.to_dict(orient="records"),
+        "ticket_promedio_mensual": [
+            {"ds": r["ds"], "ticket_promedio": r["ticket_promedio"]} 
+            for r in mensual_out.to_dict(orient="records")
+        ],
+        "top_socios": top_socios,
+        "distribucion_tarifa": dist_tarifa,
+        "variacion": variacion,
+        "estacionalidad": estacionalidad,
+
+        # Morosidad (PENDIENTE)
+        "morosidad_mensual": morosidad_mensual,                     # [{ds, pendiente_mensual, morosos_unicos}]
+        "pagado_vs_pendiente_mensual": pagado_vs_pendiente_mensual, # [{ds, pagado_mensual, pendiente_mensual, morosos_unicos}]
+        "kpis_morosidad": kpis_morosidad,                           # totales en el periodo + tasa
+        "top_deudores": top_deudores                                # top 10 por deuda
+    })
+
+
+
+
+
+
+# ========= Main =========
+if __name__ == "__main__":
+    # En cPanel, Passenger usará 'application' desde passenger_wsgi.py
+    app.run(host="0.0.0.0", port=5000, debug=True)
