@@ -710,5 +710,5 @@ def estadisticas_apr():
 
 # ========= Main =========
 if __name__ == "__main__":
-    # En cPanel, Passenger usará 'application' desde passenger_wsgi.py
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    # Solo para desarrollo local. En cPanel/Passenger NO se usa app.run()
+    app.run(host="127.0.0.1", port=5000, debug=True)
