@@ -6,19 +6,22 @@ import pandas as pd
 from prophet import Prophet
 import numpy as np  
 from flask_cors import CORS
+from datetime import datetime
 
 app = Flask(__name__)
 CORS(app) 
 #COMENTARIO
 # ========= Configuración por variables de entorno =========
 # Ejemplo (en cPanel -> Setup Python App -> Environment Variables):
+
 # AUTH_URL=https://gestionapr.cl/public/Auth/create
 # DATA_URL_HIST=https://gestionapr.cl/public/AquiaIA/consulta_historico_consumo
-# DATA_URL_DEUDA=https://gestionapr.cl/public/Webpay/consulta_deuda
+
 # AUTH_USER=puntoblue
 # AUTH_PASS=pb380380$#
-# AUTH_URL      = os.getenv("AUTH_URL", "http://10.8.91.247:8080/public_html/public/Auth/create")
-# DATA_URL_HIST = os.getenv("DATA_URL_HIST", "http://10.8.91.247:8080/public_html/public/AquiaIA/consulta_historico_consumo")
+
+# AUTH_URL      = os.getenv("AUTH_URL", "http://127.0.0.1/public_html/public/Auth/create")
+# DATA_URL_HIST = os.getenv("DATA_URL_HIST", "http://127.0.0.1/public_html/public/AquiaIA/consulta_historico_consumo")
 
 AUTH_URL      = os.getenv("AUTH_URL", "https://gestionapr.cl/public/Auth/create")
 DATA_URL_HIST = os.getenv("DATA_URL_HIST", "https://gestionapr.cl/public/AquiaIA/consulta_historico_consumo")
@@ -69,6 +72,115 @@ def to_dataframe_from_php(resp):
     data = payload["data"] if isinstance(payload, dict) and "data" in payload else payload
     df = pd.DataFrame(data)
     return df
+
+def score_morosidad(df_socio):
+    df_socio = df_socio.sort_values("ds")
+
+    pagos = df_socio["total"].fillna(0)
+    deuda = df_socio.loc[df_socio["estado_up"] == "PENDIENTE", "total"].sum()
+
+    # % meses impagos
+    meses_totales = len(df_socio)
+    meses_impagos = (df_socio["estado_up"] == "PENDIENTE").sum()
+    ratio_impago = meses_impagos / meses_totales if meses_totales else 0
+
+    # tendencia pagos
+    tendencia = pagos.diff().mean()
+
+    score = (
+        0.5 * ratio_impago +
+        0.3 * (1 if tendencia < 0 else 0) +
+        0.2 * min(deuda / (pagos.sum() + 1), 1)
+    )
+
+    return round(float(score), 2)
+
+
+def consumo_anomalo(df_socio):
+    c = df_socio["y"]
+    if len(c) < 4:
+        return False
+    z = (c.iloc[-1] - c.mean()) / (c.std() + 1e-6)
+    return abs(z) > 2.5
+
+def consumo_anomalo_detallado(g, ventana=6, umbral_pct=40, min_eventos=2):
+    g = g.sort_values("ds")
+
+    if len(g) < 4:
+        return None
+
+    ultimos = g.tail(ventana).copy()
+
+    # excluir series sin consumo real
+    if ultimos["y"].sum() == 0:
+        return None
+
+    promedio = ultimos["y"].mean()
+
+    if promedio <= 0:
+        return None
+
+    # calcular variaciones porcentuales
+    ultimos["var_pct"] = ((ultimos["y"] - promedio) / promedio) * 100
+
+    eventos = ultimos[ultimos["var_pct"].abs() >= umbral_pct]
+
+    if len(eventos) < min_eventos:
+        return None
+
+    ultimo = ultimos.iloc[-1]
+
+    nivel = "alto" if abs(ultimo["var_pct"]) >= 80 else "medio"
+
+    limite_inf = promedio * (1 - umbral_pct / 100)
+    limite_sup = promedio * (1 + umbral_pct / 100)
+
+    hist = g.sort_values("ds").tail(6)
+
+    historial = [
+        {
+            "mes": row["ds"].strftime("%Y-%m"),
+            "consumo": float(row["y"])
+        }
+        for _, row in hist.iterrows()
+    ]
+
+    return {
+        # === métricas clave ===
+        "consumo_actual_m3": float(round(ultimo["y"], 2)),
+        "consumo_promedio_m3": float(round(promedio, 2)),
+        "consumo_min_m3": float(round(ultimos["y"].min(), 2)),
+        "consumo_max_m3": float(round(ultimos["y"].max(), 2)),
+        "variacion_pct": float(round(ultimo["var_pct"], 1)),
+
+        # === contexto temporal ===
+        "mes_actual": ultimo["ds"].strftime("%Y-%m"),
+        "periodo_analizado": f"últimos {len(ultimos)} meses",
+
+        # === comportamiento ===
+        "eventos_detectados": int(len(eventos)),
+        "rango_esperado": {
+            "inferior": float(round(limite_inf, 2)),
+            "superior": float(round(limite_sup, 2))
+        },
+
+        # === clasificación ===
+        "criterio": f"{min_eventos}+ meses fuera de ±{umbral_pct}%",
+        "nivel": nivel,
+        "motivo": (
+            "Aumento persistente de consumo"
+            if ultimo["var_pct"] > 0
+            else "Disminución persistente de consumo"
+        ),
+        "recomendacion": (
+            "Verificar posible fuga, desuso del inmueble o revisión del medidor"
+            if ultimo["var_pct"] < 0
+            else "Evaluar aumento de consumo, posibles fugas internas o cambios de uso"
+        ),
+        "historial": historial
+    }
+
+
 
 # ========= Endpoints =========
 
@@ -1100,12 +1212,99 @@ def prediccion_pagos():
         "prediccion": out.to_dict(orient="records")
     })
 
+@app.route("/alertas/predictivas", methods=["POST"])
+def alertas_predictivas():
+    body = request.get_json(silent=True) or {}
+    id_apr = body.get("id_apr")
+
+    if not id_apr:
+        return jsonify({"error": "id_apr es requerido"}), 400
+
+    # 1) Token
+    try:
+        token = get_token()
+    except Exception as e:
+        return jsonify({"error": str(e)}), 502
+
+    # 2) Datos desde PHP
+    try:
+        resp = call_php_post(DATA_URL_HIST, {"id_apr": id_apr}, token)
+    except Exception as e:
+        return jsonify({"error": "Error conectando a PHP", "detail": str(e)}), 502
+
+    if resp.status_code != 200:
+        return jsonify({"error": "PHP error", "body": resp.text[:300]}), 502
+
+    df = to_dataframe_from_php(resp)
+
+    if df.empty:
+        return jsonify({"error": "Sin datos"}), 400
+
+    # 3) Normalización
+    df["ds"] = pd.to_datetime(df["ds"], errors="coerce")
+    df["y"] = pd.to_numeric(df["y"], errors="coerce")
+    df["total"] = pd.to_numeric(df["total"], errors="coerce")
+
+    df["estado_up"] = df.get("estado", "PAGADO").astype(str).str.upper()
+    df = df.dropna(subset=["ds", "y", "total"])
+
+    alertas = []
+
+    # ---------- ALERTAS POR SOCIO ----------
+    for socio_id, g in df.groupby("id_socio"):
+        score = score_morosidad(g)
+
+        if score >= 0.75:
+            nivel = "alto"
+        elif score >= 0.5:
+            nivel = "medio"
+        else:
+            nivel = None
+
+        if nivel:
+            alertas.append({
+                "tipo": "morosidad",
+                "nivel": nivel,
+                "id_socio": int(socio_id),
+                "nombre": g["nombre"].iloc[0] if "nombre" in g.columns else None,
+                "score": score,
+                "mensaje": "Alta probabilidad de morosidad"
+                           if nivel == "alto"
+                           else "Riesgo moderado de morosidad"
+            })
+
+        detalle_consumo = consumo_anomalo_detallado(g)
+
+        if detalle_consumo:
+            alertas.append({
+                "tipo": "consumo_anomalo",
+                "nivel": detalle_consumo["nivel"],
+                "id_socio": int(socio_id),
+                "nombre": g["nombre"].iloc[0] if "nombre" in g.columns else None,
+                "mensaje": "Consumo fuera de patrón histórico",
+                "detalle": detalle_consumo,
+                "criterio":detalle_consumo["criterio"]
+            })
 
 
+    # ---------- ALERTA GLOBAL INGRESOS ----------
+    mensual = df.groupby(df["ds"].dt.to_period("M"))["total"].sum()
 
+    if len(mensual) >= 3:
+        tendencia = mensual.diff().mean()
+        if tendencia < 0:
+            alertas.append({
+                "tipo": "ingresos",
+                "nivel": "medio",
+                "mensaje": "Tendencia negativa en ingresos del APR"
+            })
 
-
-
+    return jsonify({
+        "id_apr": id_apr,
+        "fecha": datetime.now().strftime("%Y-%m-%d"),
+        "total_alertas": len(alertas),
+        "alertas": alertas
+    })
 
 # ========= Main =========
 if __name__ == "__main__":
