@@ -1306,6 +1306,203 @@ def alertas_predictivas():
         "alertas": alertas
     })
 
+@app.route("/ranking", methods=["POST"])
+def ranking():
+    body = request.get_json(silent=True) or {}
+    id_apr = body.get("id_apr")
+
+    if not id_apr:
+        return jsonify({"error": "id_apr es requerido"}), 400
+
+    # ✅ NUEVO: si viene id_socio_detalle, devolvemos detalle (consumo + pagos) y salimos
+    id_socio_detalle = body.get("id_socio_detalle")
+
+    # ====================================
+    # 1) TOKEN
+    # ====================================
+    try:
+        token = get_token()
+    except Exception as e:
+        return jsonify({"error": str(e)}), 502
+
+    # ====================================
+    # 2) DATOS DESDE PHP
+    # ====================================
+    try:
+        resp = call_php_post(DATA_URL_HIST, {"id_apr": id_apr}, token)
+    except Exception as e:
+        return jsonify({"error": "Error conectando a PHP", "detail": str(e)}), 502
+
+    if resp.status_code != 200:
+        return jsonify({"error": "PHP error", "body": resp.text[:300]}), 502
+
+    df = to_dataframe_from_php(resp)
+
+    if df.empty:
+        return jsonify({"error": "Sin datos"}), 400
+
+    # ====================================
+    # 3) NORMALIZACIÓN BASE
+    # ====================================
+    df["ds"] = pd.to_datetime(df["ds"], errors="coerce")
+    df["y"] = pd.to_numeric(df["y"], errors="coerce")
+    df["total"] = pd.to_numeric(df["total"], errors="coerce")
+    df["estado_up"] = df.get("estado", "PAGADO").astype(str).str.upper()
+
+    df = df.dropna(subset=["ds", "y", "total"])
+
+    # ====================================
+    # ✅ NUEVO: DETALLE POR SOCIO (consumo + pagos)
+    # ====================================
+    if id_socio_detalle is not None:
+        try:
+            socio_id_int = int(id_socio_detalle)
+        except Exception:
+            return jsonify({"error": "id_socio_detalle inválido"}), 400
+
+        g = df[df["id_socio"].astype(str) == str(socio_id_int)].sort_values("ds")
+
+        if g.empty:
+            return jsonify({"error": "Socio no encontrado", "id_socio": socio_id_int}), 404
+
+        # últimos 6 meses (incluye mes actual si está)
+        hist = g.tail(6).copy()
+
+        # Consumo (m³)
+        consumo = [
+            {
+                "mes": row["ds"].strftime("%Y-%m"),
+                "consumo": float(round(row["y"], 2))
+            }
+            for _, row in hist.iterrows()
+        ]
+
+        # Pagos: usamos estado_up. Consideramos pagado si contiene "PAG" (PAGADO, PAGADA, etc.)
+        pagos = [
+            {
+                "mes": row["ds"].strftime("%Y-%m"),
+                "estado": str(row.get("estado_up", "")),
+                "pagado": True if "PAG" in str(row.get("estado_up", "")) else False,
+                "total": float(round(row["total"], 0))
+            }
+            for _, row in hist.iterrows()
+        ]
+
+        # Resumen simple
+        total_no_pagados = sum(1 for p in pagos if not p["pagado"])
+        total_pagados = len(pagos) - total_no_pagados
+
+        return jsonify({
+            "id_apr": int(id_apr),
+            "fecha": datetime.now().strftime("%Y-%m-%d"),
+            "detalle": {
+                "id_socio": socio_id_int,
+                "nombre": g["nombre"].iloc[0] if "nombre" in g.columns else None,
+                "ultimos_meses": len(hist),
+                "resumen_pagos": {
+                    "pagados": int(total_pagados),
+                    "no_pagados": int(total_no_pagados)
+                },
+                "consumo": consumo,
+                "pagos": pagos
+            }
+        })
+
+    # ====================================
+    # 4) CONSTRUCCIÓN RANKING
+    # ====================================
+    ranking_rows = []
+
+    for socio_id, g in df.groupby("id_socio"):
+        g = g.sort_values("ds")
+        nombre = g["nombre"].iloc[0] if "nombre" in g.columns else None
+
+        # ---- SCORE MOROSIDAD (usa tu función existente) ----
+        score_moro = score_morosidad(g)
+
+        # ---- VARIABILIDAD últimos 3 meses ----
+        ultimos_3 = g.tail(3)
+        variabilidad = float(ultimos_3["y"].std()) if len(ultimos_3) >= 2 else 0.0
+
+        # ---- VARIACIÓN último mes vs promedio 6 meses ----
+        ultimos_6 = g.tail(6)
+        if len(ultimos_6) >= 2:
+            promedio_6 = float(ultimos_6["y"].mean())
+            ultimo = float(ultimos_6["y"].iloc[-1])
+            variacion_pct = float(((ultimo - promedio_6) / promedio_6) * 100) if promedio_6 > 0 else 0.0
+        else:
+            variacion_pct = 0.0
+
+        ranking_rows.append({
+            "id_socio": int(socio_id),
+            "nombre": nombre,
+            "score_morosidad": round(float(score_moro), 3),
+            "variabilidad_m3": round(float(variabilidad), 2),
+            "variacion_consumo_pct": round(float(variacion_pct), 2)
+        })
+
+    ranking_df = pd.DataFrame(ranking_rows)
+
+    if ranking_df.empty:
+        return jsonify({"error": "Sin datos para ranking"}), 400
+
+    # ====================================
+    # 5) NORMALIZACIÓN ROBUSTA
+    # ====================================
+    ranking_df["variacion_negativa"] = ranking_df["variacion_consumo_pct"].apply(
+        lambda x: abs(x) if x < 0 else 0
+    )
+
+    ranking_df["score_variabilidad"] = ranking_df["variabilidad_m3"].rank(pct=True)
+    ranking_df["score_variacion"] = ranking_df["variacion_negativa"].rank(pct=True)
+
+    # ====================================
+    # 6) SCORE TOTAL (ponderación estratégica)
+    # ====================================
+    ranking_df["score_total"] = (
+        ranking_df["score_morosidad"] * 0.5 +
+        ranking_df["score_variabilidad"] * 0.3 +
+        ranking_df["score_variacion"] * 0.2
+    ).round(3)
+
+    # ====================================
+    # 7) CLASIFICACIÓN EJECUTIVA
+    # ====================================
+    def clasificar(score):
+        if score >= 0.75:
+            return "CRITICO"
+        elif score >= 0.6:
+            return "ALTO"
+        elif score >= 0.4:
+            return "MEDIO"
+        else:
+            return "BAJO"
+
+    ranking_df["nivel_riesgo"] = ranking_df["score_total"].apply(clasificar)
+
+    # ====================================
+    # 8) TOPS
+    # ====================================
+    ranking_combinado = ranking_df.sort_values("score_total", ascending=False).head(10)
+    top_morosidad = ranking_df.sort_values("score_morosidad", ascending=False).head(10)
+    top_caidas_consumo = ranking_df.sort_values("variacion_consumo_pct").head(10)
+    socios_mas_inestables = ranking_df.sort_values("variabilidad_m3", ascending=False).head(10)
+
+    # ====================================
+    # 9) RESPUESTA
+    # ====================================
+    return jsonify({
+        "id_apr": int(id_apr),
+        "fecha": datetime.now().strftime("%Y-%m-%d"),
+        "ranking": {
+            "ranking_combinado": ranking_combinado.to_dict(orient="records"),
+            "top_morosidad": top_morosidad.to_dict(orient="records"),
+            "top_caidas_consumo": top_caidas_consumo.to_dict(orient="records"),
+            "socios_mas_inestables": socios_mas_inestables.to_dict(orient="records")
+        }
+    })
+
+
 # ========= Main =========
 if __name__ == "__main__":
     # Solo para desarrollo local. En cPanel/Passenger NO se usa app.run()
