@@ -106,36 +106,44 @@ def consumo_anomalo(df_socio):
 def consumo_anomalo_detallado(g, ventana=6, umbral_pct=40, min_eventos=2):
     g = g.sort_values("ds")
 
-    if len(g) < 4:
+    # necesitamos: ventana meses históricos + 1 mes actual
+    if len(g) < ventana + 1:
         return None
 
-    ultimos = g.tail(ventana).copy()
+    # separar histórico y mes actual
+    historico = g.iloc[-(ventana + 1):-1].copy()  # meses cerrados
+    actual = g.iloc[-1]
 
     # excluir series sin consumo real
-    if ultimos["y"].sum() == 0:
+    if historico["y"].sum() == 0:
         return None
 
-    promedio = ultimos["y"].mean()
-
+    promedio = historico["y"].mean()
     if promedio <= 0:
         return None
 
-    # calcular variaciones porcentuales
-    ultimos["var_pct"] = ((ultimos["y"] - promedio) / promedio) * 100
+    # variación porcentual histórica
+    historico["var_pct"] = ((historico["y"] - promedio) / promedio) * 100
+    eventos = historico[historico["var_pct"].abs() >= umbral_pct]
 
-    eventos = ultimos[ultimos["var_pct"].abs() >= umbral_pct]
+    # variación del mes actual
+    var_pct_actual = ((actual["y"] - promedio) / promedio) * 100
 
-    if len(eventos) < min_eventos:
+    # el mes actual debe ser anómalo
+    if abs(var_pct_actual) < umbral_pct:
         return None
 
-    ultimo = ultimos.iloc[-1]
+    # persistencia (históricos + mes actual)
+    if len(eventos) + 1 < min_eventos:
+        return None
 
-    nivel = "alto" if abs(ultimo["var_pct"]) >= 80 else "medio"
+    nivel = "alto" if abs(var_pct_actual) >= 80 else "medio"
 
     limite_inf = promedio * (1 - umbral_pct / 100)
     limite_sup = promedio * (1 + umbral_pct / 100)
 
-    hist = g.sort_values("ds").tail(6)
+    # historial visual (incluye mes actual)
+    hist = g.tail(ventana)
 
     historial = [
         {
@@ -147,18 +155,18 @@ def consumo_anomalo_detallado(g, ventana=6, umbral_pct=40, min_eventos=2):
 
     return {
         # === métricas clave ===
-        "consumo_actual_m3": float(round(ultimo["y"], 2)),
+        "consumo_actual_m3": float(round(actual["y"], 2)),
         "consumo_promedio_m3": float(round(promedio, 2)),
-        "consumo_min_m3": float(round(ultimos["y"].min(), 2)),
-        "consumo_max_m3": float(round(ultimos["y"].max(), 2)),
-        "variacion_pct": float(round(ultimo["var_pct"], 1)),
+        "consumo_min_m3": float(round(historico["y"].min(), 2)),
+        "consumo_max_m3": float(round(historico["y"].max(), 2)),
+        "variacion_pct": float(round(var_pct_actual, 1)),
 
         # === contexto temporal ===
-        "mes_actual": ultimo["ds"].strftime("%Y-%m"),
-        "periodo_analizado": f"últimos {len(ultimos)} meses",
+        "mes_actual": actual["ds"].strftime("%Y-%m"),
+        "periodo_analizado": f"{ventana} meses cerrados",
 
         # === comportamiento ===
-        "eventos_detectados": int(len(eventos)),
+        "eventos_detectados": int(len(eventos) + 1),
         "rango_esperado": {
             "inferior": float(round(limite_inf, 2)),
             "superior": float(round(limite_sup, 2))
@@ -169,12 +177,12 @@ def consumo_anomalo_detallado(g, ventana=6, umbral_pct=40, min_eventos=2):
         "nivel": nivel,
         "motivo": (
             "Aumento persistente de consumo"
-            if ultimo["var_pct"] > 0
+            if var_pct_actual > 0
             else "Disminución persistente de consumo"
         ),
         "recomendacion": (
             "Verificar posible fuga, desuso del inmueble o revisión del medidor"
-            if ultimo["var_pct"] < 0
+            if var_pct_actual < 0
             else "Evaluar aumento de consumo, posibles fugas internas o cambios de uso"
         ),
         "historial": historial
