@@ -106,12 +106,12 @@ def consumo_anomalo(df_socio):
 def consumo_anomalo_detallado(g, ventana=6, umbral_pct=40, min_eventos=2):
     g = g.sort_values("ds")
 
-    # necesitamos: ventana meses históricos + 1 mes actual
+    # necesitamos: 6 meses históricos + 1 mes actual
     if len(g) < ventana + 1:
         return None
 
     # separar histórico y mes actual
-    historico = g.iloc[-(ventana + 1):-1].copy()  # meses cerrados
+    historico = g.iloc[-(ventana + 1):-1].copy()  # SOLO meses cerrados
     actual = g.iloc[-1]
 
     # excluir series sin consumo real
@@ -122,18 +122,18 @@ def consumo_anomalo_detallado(g, ventana=6, umbral_pct=40, min_eventos=2):
     if promedio <= 0:
         return None
 
-    # variación porcentual histórica
+    # variación histórica (para persistencia)
     historico["var_pct"] = ((historico["y"] - promedio) / promedio) * 100
     eventos = historico[historico["var_pct"].abs() >= umbral_pct]
 
-    # variación del mes actual
+    # variación del mes actual (evaluación)
     var_pct_actual = ((actual["y"] - promedio) / promedio) * 100
 
     # el mes actual debe ser anómalo
     if abs(var_pct_actual) < umbral_pct:
         return None
 
-    # persistencia (históricos + mes actual)
+    # persistencia: históricos + mes actual
     if len(eventos) + 1 < min_eventos:
         return None
 
@@ -142,15 +142,13 @@ def consumo_anomalo_detallado(g, ventana=6, umbral_pct=40, min_eventos=2):
     limite_inf = promedio * (1 - umbral_pct / 100)
     limite_sup = promedio * (1 + umbral_pct / 100)
 
-    # historial visual (incluye mes actual)
-    hist = g.tail(ventana)
-
+    # HISTORIAL: SOLO meses históricos (sin mes actual)
     historial = [
         {
             "mes": row["ds"].strftime("%Y-%m"),
             "consumo": float(row["y"])
         }
-        for _, row in hist.iterrows()
+        for _, row in historico.iterrows()
     ]
 
     return {
