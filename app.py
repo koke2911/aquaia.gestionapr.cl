@@ -1507,8 +1507,190 @@ def ranking():
             "socios_mas_inestables": socios_mas_inestables.to_dict(orient="records")
         }
     })
+@app.route("/simulaciones", methods=["POST"])
+def simulaciones():
+    body = request.get_json(silent=True) or {}
 
+    id_apr = body.get("id_apr")
+    if not id_apr:
+        return jsonify({"error": "id_apr es requerido"}), 400
 
+    # ====================================
+    # 0) PARÁMETROS
+    # ====================================
+    def safe_float(val, default=0):
+        try:
+            return float(val)
+        except:
+            return default
+
+    delta_morosidad = safe_float(body.get("morosidad_pct", 0))
+    delta_consumo   = safe_float(body.get("consumo_pct", 0))
+    delta_tarifa    = safe_float(body.get("tarifa_pct", 0))
+    regularizacion  = safe_float(body.get("regularizacion_pct", 0))
+
+    periods = int(body.get("periods", 6))
+
+    # ====================================
+    # 1) TOKEN
+    # ====================================
+    try:
+        token = get_token()
+    except Exception as e:
+        return jsonify({"error": str(e)}), 502
+
+    # ====================================
+    # 2) DATOS DESDE PHP
+    # ====================================
+    try:
+        resp = call_php_post(DATA_URL_HIST, {"id_apr": id_apr}, token)
+    except Exception as e:
+        return jsonify({"error": "Error conectando a PHP", "detail": str(e)}), 502
+
+    if resp.status_code != 200:
+        return jsonify({"error": "PHP error", "body": resp.text[:300]}), 502
+
+    df = to_dataframe_from_php(resp)
+
+    if df.empty:
+        return jsonify({"error": "Sin datos"}), 400
+
+    # ====================================
+    # 3) NORMALIZACIÓN + LIMPIEZA
+    # ====================================
+    df["ds"] = pd.to_datetime(df["ds"], errors="coerce")
+    df["y"] = pd.to_numeric(df["y"], errors="coerce")
+    df["total"] = pd.to_numeric(df["total"], errors="coerce")
+    df["estado"] = df["estado"].astype(str).str.upper()
+
+    df = df.dropna(subset=["ds", "y", "total"])
+
+    # eliminar estados basura
+    df = df[df["estado"].isin(["PAGADO", "PENDIENTE"])]
+
+    if df.empty:
+        return jsonify({"error": "Sin datos válidos (PAGADO/PENDIENTE)"}), 400
+
+    # ====================================
+    # 🚨 CORTE DESDE EL ORIGEN (ANTI FUTURO)
+    # ====================================
+    hoy = pd.Timestamp.today().normalize().replace(day=1)
+    df = df[df["ds"] <= hoy]
+
+    df_paid = df[df["estado"] == "PAGADO"]
+    df_pend = df[df["estado"] == "PENDIENTE"]
+
+    # ====================================
+    # 4) BASELINE MENSUAL
+    # ====================================
+    consumo_mensual = df.groupby("ds")["y"].sum()
+    ingresos_mensual = df_paid.groupby("ds")["total"].sum()
+    morosidad_mensual = df_pend.groupby("ds")["total"].sum()
+
+    base = pd.DataFrame({
+        "consumo": consumo_mensual,
+        "ingresos": ingresos_mensual,
+        "morosidad": morosidad_mensual
+    }).fillna(0).reset_index()
+
+    base = base.sort_values("ds")
+
+    # 🔥 CORTE CLAVE (doble seguridad)
+    base = base[base["ds"] <= hoy]
+
+    if len(base) < 6:
+        return jsonify({"error": "Datos insuficientes"}), 400
+
+    # ====================================
+    # 5) MODELO
+    # ====================================
+    df_model = base[["ds", "ingresos"]].rename(columns={"ingresos": "y"})
+
+    max_y = df_model["y"].max()
+    if max_y <= 0:
+        return jsonify({"error": "Ingresos históricos inválidos"}), 400
+
+    df_model["cap"] = max_y * 1.2
+    df_model["floor"] = 0
+
+    model = Prophet(growth="logistic", yearly_seasonality=True)
+    model.fit(df_model[["ds", "y", "cap", "floor"]])
+
+    future = model.make_future_dataframe(periods=periods, freq="MS")
+    future["cap"] = df_model["cap"].max()
+    future["floor"] = 0
+
+    forecast = model.predict(future)
+
+    # ====================================
+    # 🔥 FUTURO DESDE HOY
+    # ====================================
+    fc = forecast[["ds", "yhat"]].copy()
+    fc = fc.sort_values("ds")
+    fc = fc[fc["ds"] >= hoy]
+
+    if fc.empty:
+        return jsonify({"error": "No hay proyección disponible"}), 400
+
+    fc = fc.head(periods)
+
+    # ====================================
+    # 6) FACTORES
+    # ====================================
+    consumo_factor   = max(0, 1 + (delta_consumo / 100))
+    tarifa_factor    = max(0, 1 + (delta_tarifa / 100))
+    morosidad_factor = max(0, 1 - (delta_morosidad / 100))
+    recuperacion     = max(0, 1 + (regularizacion / 100))
+
+    # ====================================
+    # 7) SIMULACIÓN
+    # ====================================
+    resultados = []
+
+    for _, row in fc.iterrows():
+        ingreso_base = max(0, float(row["yhat"]))
+
+        ingreso_simulado = (
+            ingreso_base *
+            consumo_factor *
+            tarifa_factor *
+            morosidad_factor *
+            recuperacion
+        )
+
+        ingreso_simulado = max(0, ingreso_simulado)
+
+        resultados.append({
+            "fecha": row["ds"].strftime("%Y-%m"),
+            "baseline": round(ingreso_base, 0),
+            "simulado": round(ingreso_simulado, 0),
+            "delta": round(ingreso_simulado - ingreso_base, 0)
+        })
+
+    # ====================================
+    # 8) KPIs
+    # ====================================
+    total_base = sum(r["baseline"] for r in resultados)
+    total_sim = sum(r["simulado"] for r in resultados)
+
+    impacto = total_sim - total_base
+
+    return jsonify({
+        "id_apr": id_apr,
+        "escenario": {
+            "morosidad_pct": delta_morosidad,
+            "consumo_pct": delta_consumo,
+            "tarifa_pct": delta_tarifa,
+            "regularizacion_pct": regularizacion
+        },
+        "resumen": {
+            "ingreso_base_total": round(total_base, 0),
+            "ingreso_simulado_total": round(total_sim, 0),
+            "impacto_total": round(impacto, 0),
+            "impacto_pct": round((impacto / total_base) * 100, 2) if total_base > 0 else 0
+        },
+        "proyeccion": resultados
+    })
 # ========= Main =========
 if __name__ == "__main__":
     # Solo para desarrollo local. En cPanel/Passenger NO se usa app.run()
